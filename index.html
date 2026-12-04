@@ -728,6 +728,11 @@
                         <i class="fa-solid fa-file-excel"></i>
                         <span>Exportar CSV / Excel</span>
                     </button>
+                    <label for="import-csv-file" class="cursor-pointer px-4 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white font-semibold rounded-xl text-sm flex items-center gap-2 shadow-sm transition-colors">
+                        <i class="fa-solid fa-file-import"></i>
+                        <span>Importar CSV / Excel</span>
+                    </label>
+                    <input type="file" id="import-csv-file" accept=".csv,text/csv" onchange="importDatabaseCSV(event)" class="hidden">
                     <button onclick="openResetModal()" class="px-4 py-2.5 bg-white hover:bg-rose-50 text-rose-600 border border-rose-200 font-semibold rounded-xl text-sm flex items-center gap-2 transition-colors">
                         <i class="fa-solid fa-rotate-left"></i>
                         <span>Reiniciar Rifa</span>
@@ -1094,7 +1099,7 @@
         // CONFIGURACIÓN DE FIREBASE PARA RIFA AISEN (GITHUB PAGES)
         // ---------------------------------------------------------------------
         const EXTERNAL_FIREBASE_CONFIG = {
-            apiKey: "AIzaSyAmIgaoZu-lYCZ5czjmvjD7s8jzio_xyLs",
+            apiKey: "AIzaSyB7MfmfFWuhCnMoMhFv2HGNosUmrYHSm7A",
             authDomain: "rifa-aisen.firebaseapp.com",
             databaseURL: "https://rifa-aisen-default-rtdb.firebaseio.com",
             projectId: "rifa-aisen",
@@ -2157,32 +2162,187 @@
             showToast("Base de datos exportada en formato CSV / Excel", "success");
         };
 
-        window.openResetModal = () => document.getElementById("reset-modal").classList.remove("hidden");
-        window.closeResetModal = () => document.getElementById("reset-modal").classList.add("hidden");
+        // Analiza una fila CSV respetando comillas y delimitadores coma o punto y coma
+        function parseCSVLine(line, delimiter = ",") {
+            const result = [];
+            let current = "";
+            let inQuotes = false;
 
-        window.confirmResetRaffle = async function() {
-            const btn = document.getElementById("btn-confirm-reset");
-            btn.disabled = true;
-            try {
-                if (db && currentUser) {
-                    const purchasesCol = collection(db, "artifacts", appId, "public", "data", "purchases");
-                    const snap = await getDocs(purchasesCol);
-                    const deletions = snap.docs.map(d => deleteDoc(d.ref));
-                    await Promise.all(deletions);
+            for (let i = 0; i < line.length; i++) {
+                const char = line[i];
+                const nextChar = line[i + 1];
+
+                if (char === '"') {
+                    if (inQuotes && nextChar === '"') {
+                        current += '"';
+                        i++;
+                    } else {
+                        inQuotes = !inQuotes;
+                    }
+                } else if (char === delimiter && !inQuotes) {
+                    result.push(current.trim());
+                    current = "";
+                } else {
+                    current += char;
                 }
-                purchasesList = [];
-                selectedTickets.clear();
+            }
+            result.push(current.trim());
+            return result;
+        }
+
+        // Normaliza los códigos de boleto desde el respaldo CSV
+        function normalizeImportedTickets(rawTickets) {
+            if (!rawTickets) return [];
+            const total = Math.max(10, parseInt(raffleConfig.totalTickets) || 100);
+            const digits = total >= 1000 ? 4 : 3;
+            const parts = String(rawTickets)
+                .replace(/#/g, "")
+                .split(/[,;|/]+/)
+                .map(s => s.trim())
+                .filter(Boolean);
+
+            const normalized = [];
+            parts.forEach(part => {
+                const numeric = parseInt(part, 10);
+                if (!Number.isNaN(numeric) && numeric > 0) {
+                    normalized.push(String(numeric).padStart(digits, "0"));
+                } else {
+                    normalized.push(part);
+                }
+            });
+            return Array.from(new Set(normalized)).sort();
+        }
+
+        // Importa un archivo CSV exportado previamente sin sobrescribir compras existentes
+        window.importDatabaseCSV = async function(event) {
+            const file = event.target?.files?.[0];
+            if (!file) return;
+
+            const inputEl = event.target;
+
+            try {
+                if (authReadyPromise) {
+                    try { await authReadyPromise; } catch (_) {}
+                }
+
+                const rawText = await file.text();
+                const cleanText = rawText.replace(/^\uFEFF/, "").trim();
+                const lines = cleanText.split(/\r?\n/).filter(l => l.trim().length > 0);
+
+                if (lines.length < 2) {
+                    showToast("El archivo CSV no contiene registros para importar.", "warning");
+                    inputEl.value = "";
+                    return;
+                }
+
+                const firstLine = lines[0];
+                const delimiter = (firstLine.match(/;/g) || []).length > (firstLine.match(/,/g) || []).length ? ";" : ",";
+                const headerCols = parseCSVLine(firstLine, delimiter).map(h => h.toLowerCase());
+
+                const colIdx = {
+                    tickets: headerCols.findIndex(h => h.includes("boleto")),
+                    buyerName: headerCols.findIndex(h => h.includes("comprador") || h.includes("nombre")),
+                    buyerPhone: headerCols.findIndex(h => h.includes("telefono") || h.includes("teléfono") || h.includes("whatsapp")),
+                    buyerEmail: headerCols.findIndex(h => h.includes("correo") || h.includes("email")),
+                    amount: headerCols.findIndex(h => h.includes("monto") || h.includes("total")),
+                    reference: headerCols.findIndex(h => h.includes("referencia") || h.includes("comprobante") || h.includes("ref")),
+                    receipt: headerCols.findIndex(h => h.includes("comprobante") || h.includes("recibo")),
+                    status: headerCols.findIndex(h => h.includes("estado")),
+                    createdAt: headerCols.findIndex(h => h.includes("fecha"))
+                };
+
+                const existingTickets = new Set();
+                purchasesList.forEach(p => {
+                    if (Array.isArray(p.tickets)) {
+                        p.tickets.forEach(t => existingTickets.add(String(t)));
+                    }
+                });
+
+                let importedCount = 0;
+                let skippedCount = 0;
+
+                for (let i = 1; i < lines.length; i++) {
+                    const cols = parseCSVLine(lines[i], delimiter);
+                    if (cols.every(c => !c)) continue;
+
+                    const ticketsRaw = colIdx.tickets >= 0 ? cols[colIdx.tickets] : "";
+                    const ticketsArray = normalizeImportedTickets(ticketsRaw);
+
+                    if (ticketsArray.length === 0) {
+                        skippedCount++;
+                        continue;
+                    }
+
+                    const hasConflict = ticketsArray.some(t => existingTickets.has(t));
+                    if (hasConflict) {
+                        skippedCount++;
+                        continue;
+                    }
+
+                    const buyerName = colIdx.buyerName >= 0 ? cols[colIdx.buyerName] : "Comprador Importado";
+                    const buyerPhone = colIdx.buyerPhone >= 0 ? cols[colIdx.buyerPhone] : "";
+                    const buyerEmail = colIdx.buyerEmail >= 0 ? cols[colIdx.buyerEmail] : "";
+                    const parsedAmount = colIdx.amount >= 0 ? parseFloat(String(cols[colIdx.amount]).replace(/[^0-9.-]/g, "")) : NaN;
+                    const totalAmount = !Number.isNaN(parsedAmount) && parsedAmount > 0
+                        ? parsedAmount
+                        : ticketsArray.length * (parseFloat(raffleConfig.ticketPrice) || 5);
+                    const reference = colIdx.reference >= 0 ? cols[colIdx.reference] : "RESTAURADO";
+                    const rawReceipt = colIdx.receipt >= 0 ? cols[colIdx.receipt] : "";
+                    const receiptUrl = rawReceipt && /^https?:\/\//i.test(rawReceipt) ? rawReceipt : "";
+                    const rawStatus = colIdx.status >= 0 ? (cols[colIdx.status] || "").toLowerCase() : "";
+                    const status = rawStatus.includes("confirm") ? "confirmed" : "pending";
+                    const createdAt = (colIdx.createdAt >= 0 && cols[colIdx.createdAt]) ? cols[colIdx.createdAt] : new Date().toISOString();
+
+                    const restoredRecord = {
+                        tickets: ticketsArray,
+                        buyerName: buyerName || "Comprador Importado",
+                        buyerPhone,
+                        buyerEmail,
+                        reference,
+                        receiptUrl,
+                        totalAmount,
+                        status,
+                        createdAt
+                    };
+
+                    let savedCloud = false;
+                    if (db) {
+                        if (!currentUser && auth) {
+                            const cred = await signInAnonymously(auth);
+                            currentUser = cred.user;
+                        }
+                        if (currentUser) {
+                            const purchasesCol = collection(db, "artifacts", appId, "public", "data", "purchases");
+                            const docRef = await addDoc(purchasesCol, restoredRecord);
+                            restoredRecord.id = docRef.id;
+                            savedCloud = true;
+                        }
+                    }
+
+                    if (!savedCloud) {
+                        restoredRecord.id = "restored-" + Date.now() + "-" + i;
+                    }
+
+                    purchasesList.unshift(restoredRecord);
+                    ticketsArray.forEach(t => existingTickets.add(t));
+                    importedCount++;
+                }
+
                 saveLocalPurchasesBackup();
                 updateGoalProgress();
                 renderTicketsGrid();
                 renderDatabaseTable();
-                closeResetModal();
-                showToast("La rifa ha sido reiniciada a 0 boletos vendidos.", "success");
+
+                if (importedCount > 0) {
+                    showToast(`Se restauraron ${importedCount} compra(s) desde el CSV${skippedCount > 0 ? ` (${skippedCount} omitidas por ya existir)` : ""}.`, "success");
+                } else {
+                    showToast("No se importaron compras nuevas (los boletos del archivo ya están registrados o el formato no coincidió).", "warning");
+                }
             } catch (err) {
-                console.error(err);
-                showToast("Error al reiniciar la rifa.", "error");
+                console.error("Error importando CSV:", err);
+                showToast("No se pudo importar el archivo CSV: " + (err.message || "Error inesperado"), "error");
             } finally {
-                btn.disabled = false;
+                inputEl.value = "";
             }
         };
 
